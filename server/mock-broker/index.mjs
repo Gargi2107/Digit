@@ -17,31 +17,33 @@ export function fillMockOrder(order) {
   };
 }
 
+export async function handleMockBroker(request, response, ordersPath = '/orders') {
+  const send = (status, payload) => {
+    response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    response.end(JSON.stringify(payload));
+  };
+  if (request.method === 'GET' && (request.url === '/' || request.url === '/health')) {
+    return send(200, { service: 'Digit mock broker', status: 'ok', orders: 'POST /orders' });
+  }
+  if (request.url !== ordersPath) return send(404, { error: 'Unknown broker endpoint.' });
+  if (request.method !== 'POST') return send(405, { error: 'Use POST to submit an order.' });
+  try {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > 4096) return send(413, { error: 'Order request is too large.' });
+      chunks.push(chunk);
+    }
+    const fill = fillMockOrder(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    return fill ? send(200, fill) : send(422, { error: 'Invalid stock order.' });
+  } catch {
+    return send(400, { error: 'Invalid order JSON.' });
+  }
+}
+
 export function createMockBroker() {
-  return createServer(async (request, response) => {
-    const send = (status, payload) => {
-      response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      response.end(JSON.stringify(payload));
-    };
-    if (request.method === 'GET' && (request.url === '/' || request.url === '/health')) {
-      return send(200, { service: 'Digit mock broker', status: 'ok', orders: 'POST /orders' });
-    }
-    if (request.url !== '/orders') return send(404, { error: 'Unknown broker endpoint.' });
-    if (request.method !== 'POST') return send(405, { error: 'Use POST to submit an order.' });
-    try {
-      const chunks = [];
-      let size = 0;
-      for await (const chunk of request) {
-        size += chunk.length;
-        if (size > 4096) return send(413, { error: 'Order request is too large.' });
-        chunks.push(chunk);
-      }
-      const fill = fillMockOrder(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      return fill ? send(200, fill) : send(422, { error: 'Invalid stock order.' });
-    } catch {
-      return send(400, { error: 'Invalid order JSON.' });
-    }
-  });
+  return createServer((request, response) => handleMockBroker(request, response));
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

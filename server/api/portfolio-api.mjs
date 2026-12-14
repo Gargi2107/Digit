@@ -57,11 +57,12 @@ async function readPortfolio(pool, uid, mode) {
   return row ? { ...row, cash: Number(row.cash) } : emptyPortfolio();
 }
 
-async function requestMockFill(brokerUrl, walletId, trade) {
+async function requestMockFill(broker, walletId, trade) {
   const reference = createHash('sha256').update(`${walletId}:${trade.requestId}`).digest('hex');
   const { symbol, side, quantity, price } = trade;
-  const response = await fetch(new URL('/orders', brokerUrl), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+  const response = await fetch(new URL(broker.path, broker.url), {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...broker.headers },
+    redirect: 'error',
     body: JSON.stringify({ reference, symbol, side, quantity, price }),
     signal: AbortSignal.timeout(2000),
   });
@@ -74,7 +75,7 @@ async function requestMockFill(brokerUrl, walletId, trade) {
   return fill.orderId;
 }
 
-async function placeOrder(pool, uid, mode, trade, brokerUrl) {
+async function placeOrder(pool, uid, mode, trade, broker) {
   const completed = await pool.query(
     `select symbol, side, quantity, price from digit.orders o join digit.portfolios p on p.id = o.portfolio_id
      where p.firebase_uid = $1 and p.mode = $2 and o.request_id = $3`, [uid, mode, trade.requestId],
@@ -126,7 +127,7 @@ async function placeOrder(pool, uid, mode, trade, brokerUrl) {
     const [order] = next.orders;
     if (asset.type === 'stock') {
       try {
-        order.id = await requestMockFill(brokerUrl, wallet.id, trade);
+        order.id = await requestMockFill(broker, wallet.id, trade);
       } catch {
         await client.query('rollback');
         return 'The mock broker could not confirm this order. Your portfolio was not updated. Try confirming again.';
@@ -165,7 +166,11 @@ function verifyRetry(order, trade) {
   }
 }
 
-export function createPortfolioApi({ databaseUrl, firebaseProjectId, databaseCaFile, brokerUrl = 'http://127.0.0.1:3100' }) {
+export function createPortfolioApi({
+  databaseUrl, firebaseProjectId, databaseCaFile, brokerUrl = 'http://127.0.0.1:3100',
+  brokerPath = '/orders', brokerHeaders,
+}) {
+  const broker = { url: brokerUrl, path: brokerPath, headers: brokerHeaders };
   let pool;
   async function middleware(request, response, next) {
     const url = new URL(request.url, 'http://localhost');
@@ -205,7 +210,7 @@ export function createPortfolioApi({ databaseUrl, firebaseProjectId, databaseCaF
         pool.on('error', error => console.error('Digit database pool error:', error.code ?? 'UNKNOWN'));
       }
       if (trade) {
-        const error = await placeOrder(pool, uid, mode, trade, brokerUrl);
+        const error = await placeOrder(pool, uid, mode, trade, broker);
         return error ? send(409, { error }) : send(200, { success: true });
       }
       return send(200, await readPortfolio(pool, uid, mode));
