@@ -1,70 +1,44 @@
-# Getting Started with Create React App
+# Digit
 
-This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
+Digit is a React and Vite workspace for researching Indian investments and practising stock trades with virtual money.
 
-## Available Scripts
+## Run locally
 
-In the project directory, you can run:
+Use Node.js 20.19 or later in the 20.x line, or Node.js 22.12 or later. Run these commands from the project directory.
 
-### `npm start`
+```powershell
+npm ci
+if ($LASTEXITCODE -eq 0) { npm start -- --host 127.0.0.1 }
+```
 
-Runs the app in the development mode.\
-Open [http://localhost:3000](http://localhost:3000) to view it in your browser.
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). Press `Ctrl+C` in the terminal to stop the server. If PowerShell blocks `npm.ps1`, use `npm.cmd` in place of `npm`.
 
-The page will reload when you make changes.\
-You may also see any lint errors in the console.
+Run `npm ci` on first setup or after `package-lock.json` changes. Stop any running Digit dev server before reinstalling dependencies, since Windows can lock the Rolldown native module while Vite is running. For regular development, run `npm start -- --host 127.0.0.1`.
 
-### `npm test`
+## What you can do
 
-Launches the test runner in the interactive watch mode.\
-See the section about [running tests](https://facebook.github.io/create-react-app/docs/running-tests) for more information.
+- **Stocks** — Search 12 NSE-listed companies, filter by sector, save a watchlist, and explore price charts and market details.
+- **Paper trading** — Review and confirm simulated buys and sells. Each portfolio starts with ₹10,00,000 in virtual cash and tracks holdings, realised and unrealised profit or loss, and order history.
+- **Mutual funds** — Search Indian schemes and view published NAV history and changes over one month, three months, six months, and one year.
+- **Bonds** — Explore fixed-income basics, estimate coupon payments, and access RBI Retail Direct.
 
-### `npm run build`
+## Market data and accounts
 
-Builds the app for production to the `build` folder.\
-It correctly bundles React in production mode and optimizes the build for the best performance.
+The Vite server exposes `/api/market/` and fetches NSE stock history from Yahoo Finance and mutual fund data from MFapi.in. Both feeds work without a market-data API key. Stock reference prices may be delayed. If the stock feed is unavailable, select **Sample data** on the Stocks page to continue practising. Market and sample orders use separate portfolios.
 
-The build is minified and the filenames include the hashes.\
-Your app is ready to be deployed!
+Guest portfolios are stored in IndexedDB for the current browser and site address. Signed-in portfolios use Supabase and sync through the Node API. Any portfolios previously saved by a signed-in user stay in that browser's IndexedDB. The cloud portfolio starts separately.
 
-See the section about [deployment](https://facebook.github.io/create-react-app/docs/deployment) for more information.
+## Set up cloud portfolios
 
-### `npm run eject`
+1. Open your Supabase project's **SQL Editor** and run [the portfolio migration](supabase/migrations/20261214000100_digit_portfolios.sql) once.
+2. Copy `.env.example` to `.env.local`. Set `DIGIT_DATABASE_URL` to the **Session pooler** connection string, with the database password URL-encoded. Set `DIGIT_FIREBASE_PROJECT_ID` to the project ID used by [`src/firebase.js`](src/firebase.js). Keep `.env.local` private. [Supabase connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres)
+3. Start the development server. Sign in and open **Paper portfolio**. Market and sample portfolios sync independently for each Firebase account. [Firebase Authentication setup](https://firebase.google.com/docs/auth/web/password-auth)
 
-**Note: this is a one-way operation. Once you `eject`, you can't go back!**
+## Preview a production build locally
 
-If you aren't satisfied with the build tool and configuration choices, you can `eject` at any time. This command will remove the single build dependency from your project.
+```powershell
+npm run build
+npm run preview -- --host 127.0.0.1
+```
 
-Instead, it will copy all the configuration files and the transitive dependencies (webpack, Babel, ESLint, etc) right into your project so you have full control over them. All of the commands except `eject` will still work, but they will point to the copied scripts so you can tweak them. At this point you're on your own.
-
-You don't have to ever use `eject`. The curated feature set is suitable for small and middle deployments, and you shouldn't feel obligated to use this feature. However we understand that this tool wouldn't be useful if you couldn't customize it when you are ready for it.
-
-## Learn More
-
-You can learn more in the [Create React App documentation](https://facebook.github.io/create-react-app/docs/getting-started).
-
-To learn React, check out the [React documentation](https://reactjs.org/).
-
-### Code Splitting
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/code-splitting](https://facebook.github.io/create-react-app/docs/code-splitting)
-
-### Analyzing the Bundle Size
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size](https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size)
-
-### Making a Progressive Web App
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app](https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app)
-
-### Advanced Configuration
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/advanced-configuration](https://facebook.github.io/create-react-app/docs/advanced-configuration)
-
-### Deployment
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/deployment](https://facebook.github.io/create-react-app/docs/deployment)
-
-### `npm run build` fails to minify
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify](https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify)
+Open the address printed in the terminal, usually [http://127.0.0.1:4173](http://127.0.0.1:4173). The build writes to `dist/`. Vite Preview is intended for local checks. A deployment also needs a server for `/api/market/` and `/api/portfolio`, plus SPA routing for direct links such as `/stocks/TCS`. [Vite build and preview documentation](https://vite.dev/guide/static-deploy.html)
