@@ -1,7 +1,6 @@
 # Digit architecture
 
-Last updated: 2026-12-15  
-Companion document: [Product requirements](PRD.md)
+Last updated: 2026-12-17
 
 ## Components
 
@@ -41,6 +40,17 @@ The stock broker call currently runs inside the database transaction. This keeps
 
 Keep `DIGIT_DATABASE_URL` and `DIGIT_FIREBASE_PROJECT_ID` in the server environment for the applicable deployment. TLS certificate verification is enabled for PostgreSQL. `DIGIT_MOCK_BROKER_URL` can point to a separate broker service. On a protected Vercel deployment, the server can use `VERCEL_AUTOMATION_BYPASS_SECRET` for the hosted broker request when needed. See [local setup](README.md) and the [environment template](.env.example).
 
+## Microservices and Docker option
+
+**Status: Discussed.** Digit currently deploys the frontend and API functions together on Vercel. The mock broker already runs as a separate process during local development.
+
+We could deploy **Market Data**, **Portfolio and Orders**, and **Mock Broker** independently while keeping their code in the same repository. Market Data would own quote fetching and caching, Portfolio and Orders would own the trading tables in Supabase PostgreSQL, and the broker would return simulated stock fills over HTTP.
+
+- **Docker Compose for local development.** Each service could run in its own container and use Compose service names to reach the others over HTTP. Supabase would still host PostgreSQL, and Firebase would still handle authentication.
+- **Separate Vercel projects for hosted deployments.** Each service could run as a Vercel Function in its own project, with Vercel managing the runtime. Docker is optional. Independent deployment and clear API boundaries define the service split.
+
+The smallest first step would be to deploy the mock broker independently and point `DIGIT_MOCK_BROKER_URL` at it. A remote broker can add latency while the portfolio row is locked. Moving the broker call outside that transaction through a pending-order workflow is a separate design decision.
+
 ## Verification
 
 `npm test` runs the portfolio integration suite using disposable PostgreSQL storage, test-signed identity tokens, and a local mock broker. It covers authentication, order retries, broker failure, insufficient cash, stock and fund quantity limits, and Treasury bill maturity. Deployment verification is separate. Sign in to the deployed app, place a paper stock order, and confirm it appears in order history.
@@ -51,5 +61,6 @@ Keep `DIGIT_DATABASE_URL` and `DIGIT_FIREBASE_PROJECT_ID` in the server environm
 | --- | --- |
 | 2026-12-15 | Use Firebase for identity and Supabase PostgreSQL for the trading ledger. This supports account-based portfolios and atomic paper-order updates. |
 | 2026-12-15 | Use an HTTP mock broker for stock fills. Run it as a standalone process locally and expose it as a Vercel Function on hosted deployments. |
+| 2026-12-17 | Discussed independent service deployments, with Docker Compose as an option for local development and separate Vercel projects as a hosted option. |
 
-Update the affected sections when an implementation decision is agreed. Record the date, rationale, and relevant trade-offs here. Update the PRD when the decision changes product behavior or scope.
+Update the affected sections when an implementation decision is agreed. Record the date, rationale, and relevant trade-offs here.
