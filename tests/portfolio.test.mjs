@@ -23,7 +23,9 @@ test('paper orders use one consistent portfolio across sessions', async context 
   await new Promise(resolve => broker.listen(0, '127.0.0.1', resolve));
   const brokerUrl = `http://127.0.0.1:${broker.address().port}`;
   const realFetch = globalThis.fetch;
-  let brokerAvailable = true;
+  let pauseBroker;
+  let brokerMode = 'normal';
+  const references = [];
   let forwarded = 0;
 
   context.after(() => db.close());
@@ -33,7 +35,12 @@ test('paper orders use one consistent portfolio across sessions', async context 
     const url = new URL(target.url ?? target);
     if (url.origin === brokerUrl) {
       forwarded++;
-      return brokerAvailable ? realFetch(target, options) : Response.json({ error: 'Unavailable' }, { status: 503 });
+      if (pauseBroker) await pauseBroker();
+      references.push(JSON.parse(options.body).reference);
+      if (brokerMode === 'reject') return Response.json({ error: 'Rejected' }, { status: 422 });
+      const response = await realFetch(target, options);
+      if (brokerMode === 'lost') throw new Error('Fill response lost');
+      return response;
     }
     if (url.hostname === 'www.googleapis.com') return Response.json({ keys: [jwk] });
     if (url.hostname === 'api.mfapi.in' && url.pathname === '/mf/122639') {
@@ -47,11 +54,16 @@ test('paper orders use one consistent portfolio across sessions', async context 
     return { ...result, rowCount: result.rows.length };
   }
   context.mock.method(pg.Pool.prototype, 'query', query);
-  context.mock.method(pg.Pool.prototype, 'connect', async () => ({ query, release() {} }));
+  let portfolioPool;
+  context.mock.method(pg.Pool.prototype, 'connect', async function () {
+    portfolioPool = this;
+    return { query, release() {} };
+  });
 
-  const migration = await readFile(new URL('../supabase/migrations/20261214000100_digit_portfolios.sql', import.meta.url), 'utf8');
+  let migration = await readFile(new URL('../supabase/migrations/20261214000100_digit_portfolios.sql', import.meta.url), 'utf8');
+  migration += await readFile(new URL('../supabase/migrations/20261217000100_async_stock_orders.sql', import.meta.url), 'utf8');
   await db.exec(migration);
-  const { middleware } = createPortfolioApi({ databaseUrl: 'postgres://test:test@localhost/test', firebaseProjectId: project, brokerUrl });
+  const { middleware, processNext } = createPortfolioApi({ databaseUrl: 'postgres://test:test@localhost/test', firebaseProjectId: project, brokerUrl });
   async function session(uid) {
     return new SignJWT({ auth_time: Math.floor(Date.now() / 1000) })
       .setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
@@ -101,9 +113,19 @@ test('paper orders use one consistent portfolio across sessions', async context 
   });
 
   await context.test('applies a retried order once and exposes it to a second session', async () => {
-    assert.equal((await request(account, 'sample', stockBuy)).status, 200);
-    assert.equal((await request(secondDevice, 'sample', stockBuy)).status, 200);
+    const accepted = await request(account, 'sample', stockBuy);
+    assert.equal(accepted.status, 202);
+    assert.equal((await request(secondDevice, 'sample', stockBuy)).body.id, accepted.body.id);
     assert.equal((await request(secondDevice, 'sample', { ...stockBuy, quantity: 1 })).status, 409);
+    const pending = (await request(secondDevice, 'sample')).body;
+    assert.equal(pending.cash, startingCash);
+    assert.equal(pending.reservedCash, stockBuy.price * 2);
+    assert.equal(pending.orders[0].status, 'pending');
+    assert.equal(forwarded, 0);
+    await processNext();
+    const replay = await request(account, 'sample', stockBuy);
+    assert.equal(replay.body.status, 'filled');
+    assert.equal(replay.body.id, accepted.body.id);
     const { body } = await request(secondDevice, 'sample');
     assert.equal(body.positions.RELIANCE.quantity, 2);
     assert.equal(body.cash, startingCash - orderValue(stock, stockBuy.price, 2));
@@ -113,20 +135,60 @@ test('paper orders use one consistent portfolio across sessions', async context 
     assert.deepEqual((await request(secondDevice, 'market')).body, emptyPortfolio());
   });
 
-  await context.test('preserves the portfolio when the mock broker cannot confirm a fill', async () => {
-    const before = (await request(account, 'sample')).body;
+  await context.test('retains reservations after lost confirmation and recovers the same fill', async () => {
     const sell = order(stock, price, 'sell', 1);
-    brokerAvailable = false;
+    const accepted = await request(account, 'sample', sell);
+    assert.equal(accepted.status, 202);
+    brokerMode = 'lost';
     try {
-      const response = await request(account, 'sample', sell);
-      assert.equal(response.status, 409);
-      assert.match(response.body.error, /mock broker could not confirm/);
-      assert.deepEqual((await request(secondDevice, 'sample')).body, before);
+      await processNext();
+      assert.equal(await processNext(), false);
+      const { body } = await request(account, 'sample');
+      assert.equal(body.positions.RELIANCE.reserved, 1);
+      assert.equal(body.positions.RELIANCE.quantity, 2);
+      assert.equal((await request(account, 'sample', order(stock, price, 'sell', 2))).status, 409);
     } finally {
-      brokerAvailable = true;
+      brokerMode = 'normal';
     }
-    assert.equal((await request(account, 'sample', sell)).status, 200);
+    await db.query("update digit.orders set ready_at = now() where id = $1", [accepted.body.id]);
+    await processNext();
+    assert.equal(references.at(-1), references.at(-2));
     assert.equal((await request(secondDevice, 'sample')).body.positions.RELIANCE.quantity, 1);
+    assert.equal(await processNext(), false);
+  });
+
+  await context.test('releases reserved shares after a definitive rejection', async () => {
+    const sell = order(stock, price, 'sell', 1);
+    await request(account, 'sample', sell);
+    brokerMode = 'reject';
+    try { await processNext(); } finally { brokerMode = 'normal'; }
+    const { body } = await request(account, 'sample');
+    assert.deepEqual(body.positions.RELIANCE, { quantity: 1, cost: stockBuy.price });
+    assert.equal((await request(account, 'sample', sell)).body.status, 'failed');
+  });
+
+  await context.test('an expired worker lease can be recovered without settling twice', async () => {
+    const token = await session('worker-recovery');
+    const accepted = await request(token, 'sample', stockBuy);
+    const entered = gate();
+    const release = gate();
+    pauseBroker = () => { entered.resolve(); return release.promise; };
+    const firstWorker = processNext();
+    try {
+      await Promise.race([entered.promise, firstWorker.then(() => assert.fail('Worker missed the broker'))]);
+      pauseBroker = undefined;
+      await db.query('update digit.orders set ready_at = now() where id = $1', [accepted.body.id]);
+      assert.equal(await processNext(), true);
+    } finally {
+      pauseBroker = undefined;
+      release.resolve();
+      await firstWorker;
+    }
+    const { body } = await request(token, 'sample');
+    assert.equal(body.cash, startingCash - stockBuy.price * 2);
+    assert.equal(body.positions.RELIANCE.quantity, 2);
+    assert.equal(body.orders.length, 1);
+    assert.equal(body.orders[0].status, 'filled');
   });
 
   await context.test('rejects selling more stock than the portfolio holds', async () => {
@@ -164,4 +226,70 @@ test('paper orders use one consistent portfolio across sessions', async context 
     assert.equal(body.cash, before.cash + 20_000);
     assert.equal(body.orders.length, before.orders.length + 1);
   });
+
+  await context.test('serializes competing buys against the same cash', {
+    skip: !process.env.DIGIT_TEST_POSTGRES_URL && 'Set DIGIT_TEST_POSTGRES_URL to a local PostgreSQL server',
+  }, async t => {
+    // PGlite shares one session. This case needs independently lockable transactions.
+    pg.Pool.prototype.query.mock.restore();
+    pg.Pool.prototype.connect.mock.restore();
+    const url = new URL(process.env.DIGIT_TEST_POSTGRES_URL);
+    assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(url.hostname));
+    const admin = new pg.Client({ connectionString: url.href });
+    await admin.connect();
+    const database = 'digit_test_' + crypto.randomUUID().replaceAll('-', '');
+    try {
+      await admin.query('create database ' + database);
+      url.pathname = '/' + database;
+      const sessions = new pg.Pool({ connectionString: url.href });
+      try {
+        await sessions.query(migration);
+        const buy = order(stock, price, 'buy', 1);
+        const uid = 'competing-buys';
+        await sessions.query('insert into digit.portfolios (firebase_uid, mode, cash) values ($1, $2, $3)', [uid, 'sample', buy.price]);
+        // Route the existing middleware through the disposable pool, preserving real pg sessions.
+        t.mock.method(portfolioPool, 'connect', sessions.connect.bind(sessions));
+        t.mock.method(portfolioPool, 'query', sessions.query.bind(sessions));
+        const token = await session(uid);
+        const entered = gate();
+        const release = gate();
+        pauseBroker = () => { entered.resolve(); return release.promise; };
+        const calls = forwarded;
+        const results = await Promise.all([request(token, 'sample', buy),
+          request(token, 'sample', { ...buy, requestId: crypto.randomUUID() })]);
+        assert.deepEqual(results.map(result => result.status).sort(), [202, 409]);
+        assert.match(results.find(result => result.status === 409).body.error, /available virtual cash/);
+        const processing = processNext();
+        try {
+          await Promise.race([entered.promise, processing.then(() => assert.fail('Worker missed the broker'))]);
+          const pending = (await request(token, 'sample')).body;
+          assert.equal(pending.reservedCash, buy.price);
+          assert.equal(pending.orders[0].status, 'pending');
+          assert.equal(await processNext(), false);
+          const competing = await request(token, 'sample', { ...buy, requestId: crypto.randomUUID() });
+          assert.equal(competing.status, 409);
+        } finally {
+          release.resolve();
+          pauseBroker = undefined;
+          await processing;
+        }
+        assert.equal(forwarded - calls, 1);
+        const { body } = await request(token, 'sample');
+        assert.equal(body.cash, 0);
+        assert.equal(body.positions.RELIANCE.quantity, 1);
+        assert.equal(body.orders.length, 1);
+      } finally {
+        await sessions.end();
+        await admin.query('drop database ' + database);
+      }
+    } finally {
+      await admin.end();
+    }
+  });
 });
+
+function gate() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}

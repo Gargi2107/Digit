@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { processStockOrder, writePosition } from './stock-worker.mjs';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import pg from 'pg';
 import { getFundQuote, getStockQuote } from './market-api.mjs';
@@ -49,35 +49,26 @@ async function readPortfolio(pool, uid, mode) {
     `select cash, coalesce((select jsonb_object_agg(symbol, jsonb_build_object('quantity', quantity, 'cost', cost))
        from digit.holdings where portfolio_id = p.id), '{}'::jsonb) as positions,
        coalesce((select jsonb_agg(jsonb_build_object('id', id, 'symbol', symbol, 'side', side, 'quantity', quantity,
-         'price', price, 'total', total, 'realized', realized, 'time', time, 'quoteTime', quote_time)
+         'status', status, 'price', price, 'total', total, 'realized', realized, 'time', time, 'quoteTime', quote_time)
          order by time desc, id) from digit.orders where portfolio_id = p.id), '[]'::jsonb) as orders
        from digit.portfolios p where firebase_uid = $1 and mode = $2`, [uid, mode],
   );
   const row = result.rows[0];
-  return row ? { ...row, cash: Number(row.cash) } : emptyPortfolio();
-}
-
-async function requestMockFill(broker, walletId, trade) {
-  const reference = createHash('sha256').update(`${walletId}:${trade.requestId}`).digest('hex');
-  const { symbol, side, quantity, price } = trade;
-  const response = await fetch(new URL(broker.path, broker.url), {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...broker.headers },
-    redirect: 'error',
-    body: JSON.stringify({ reference, symbol, side, quantity, price }),
-    signal: AbortSignal.timeout(2000),
-  });
-  const fill = response.ok ? await response.json() : null;
-  if (fill?.status !== 'filled' || fill.reference !== reference || fill.symbol !== symbol ||
-      fill.side !== side || fill.quantity !== quantity || fill.price !== price ||
-      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(fill.orderId ?? '')) {
-    throw new Error('The mock broker did not confirm the order.');
+  if (!row) return emptyPortfolio();
+  const portfolio = { ...row, cash: Number(row.cash) };
+  for (const order of row.orders.filter(order => order.status === 'pending')) {
+    if (order.side === 'buy') portfolio.reservedCash = (portfolio.reservedCash ?? 0) + order.total;
+    else {
+      const holding = row.positions[order.symbol];
+      holding.reserved = (holding.reserved ?? 0) + order.quantity;
+    }
   }
-  return fill.orderId;
+  return portfolio;
 }
 
-async function placeOrder(pool, uid, mode, trade, broker) {
+async function placeOrder(pool, uid, mode, trade) {
   const completed = await pool.query(
-    `select symbol, side, quantity, price from digit.orders o join digit.portfolios p on p.id = o.portfolio_id
+    `select o.id, status, symbol, side, quantity, price from digit.orders o join digit.portfolios p on p.id = o.portfolio_id
      where p.firebase_uid = $1 and p.mode = $2 and o.request_id = $3`, [uid, mode, trade.requestId],
   );
   if (completed.rowCount) return verifyRetry(completed.rows[0], trade);
@@ -106,7 +97,7 @@ async function placeOrder(pool, uid, mode, trade, broker) {
       'select id, cash from digit.portfolios where firebase_uid = $1 and mode = $2 for update', [uid, mode],
     );
     const existing = await client.query(
-      'select symbol, side, quantity, price from digit.orders where portfolio_id = $1 and request_id = $2',
+      'select id, status, symbol, side, quantity, price from digit.orders where portfolio_id = $1 and request_id = $2',
       [wallet.id, trade.requestId],
     );
     if (existing.rowCount) {
@@ -117,40 +108,35 @@ async function placeOrder(pool, uid, mode, trade, broker) {
       'select quantity, cost from digit.holdings where portfolio_id = $1 and symbol = $2', [wallet.id, trade.symbol],
     );
     const positions = holding ? { [trade.symbol]: { quantity: Number(holding.quantity), cost: Number(holding.cost) } } : {};
+    const { rows: [reserved] } = await client.query(
+      `select coalesce(sum(total) filter (where side = 'buy'), 0) as cash,
+              coalesce(sum(quantity) filter (where side = 'sell' and symbol = $2), 0) as shares
+       from digit.orders where portfolio_id = $1 and status = 'pending'`, [wallet.id, trade.symbol]);
     let next;
     try {
+      if (trade.side === 'sell' && trade.quantity > Number(holding?.quantity ?? 0) - Number(reserved.shares))
+        throw new Error('This order exceeds your available units.');
       next = executeTrade({ cash: Number(wallet.cash), positions, orders: [] }, { ...trade, mode, quote });
+      if (trade.side === 'buy' && next.cash < Number(reserved.cash))
+        throw new Error('This order exceeds your available virtual cash.');
     } catch (error) {
       await client.query('rollback');
       return error.message;
     }
     const [order] = next.orders;
-    if (asset.type === 'stock') {
-      try {
-        order.id = await requestMockFill(broker, wallet.id, trade);
-      } catch {
-        await client.query('rollback');
-        return 'The mock broker could not confirm this order. Your portfolio was not updated. Try confirming again.';
-      }
-    }
-    const position = next.positions[trade.symbol];
-    if (position) {
-      await client.query(
-        `insert into digit.holdings (portfolio_id, symbol, quantity, cost) values ($1, $2, $3, $4)
-         on conflict (portfolio_id, symbol) do update set quantity = excluded.quantity, cost = excluded.cost`,
-        [wallet.id, trade.symbol, position.quantity, position.cost],
-      );
-    } else {
-      await client.query('delete from digit.holdings where portfolio_id = $1 and symbol = $2', [wallet.id, trade.symbol]);
+    const status = asset.type === 'stock' ? 'pending' : 'filled';
+    if (status === 'filled') {
+      await writePosition(client, wallet.id, trade, next);
+      await client.query('update digit.portfolios set cash = $1 where id = $2', [next.cash, wallet.id]);
     }
     await client.query(
-      `insert into digit.orders (id, portfolio_id, request_id, symbol, side, quantity, price, total, realized, time, quote_time)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      `insert into digit.orders (id, portfolio_id, request_id, symbol, side, quantity, price, total, realized, time, quote_time, status)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [order.id, wallet.id, trade.requestId, order.symbol, order.side, order.quantity, order.price, order.total,
-        order.realized, order.time, order.quoteTime],
+        status === 'filled' ? order.realized : null, order.time, order.quoteTime, status],
     );
-    await client.query('update digit.portfolios set cash = $1 where id = $2', [next.cash, wallet.id]);
     await client.query('commit');
+    return { id: order.id, status };
   } catch (error) {
     await client.query('rollback').catch(() => {});
     throw error;
@@ -164,6 +150,7 @@ function verifyRetry(order, trade) {
       Number(order.quantity) !== trade.quantity || Number(order.price) !== trade.price) {
     return 'This request already belongs to another order. Review the order again.';
   }
+  return { id: order.id, status: order.status };
 }
 
 export function createPortfolioApi({
@@ -172,6 +159,23 @@ export function createPortfolioApi({
 }) {
   const broker = { url: brokerUrl, path: brokerPath, headers: brokerHeaders };
   let pool;
+  function getPool() {
+    if (!pool) {
+      const connection = new URL(databaseUrl);
+      pool = new pg.Pool({
+        host: connection.hostname, port: Number(connection.port || 5432),
+        user: decodeURIComponent(connection.username), password: decodeURIComponent(connection.password),
+        database: decodeURIComponent(connection.pathname.slice(1)),
+        ssl: {
+          rejectUnauthorized: true,
+          ...(databaseCaFile && { ca: readFileSync(databaseCaFile, 'utf8') }),
+        },
+        max: 5, connectionTimeoutMillis: 5000,
+      });
+      pool.on('error', error => console.error('Digit database pool error:', error.code ?? 'UNKNOWN'));
+    }
+    return pool;
+  }
   async function middleware(request, response, next) {
     const url = new URL(request.url, 'http://localhost');
     if (url.pathname !== '/api/portfolio') return next();
@@ -195,23 +199,11 @@ export function createPortfolioApi({
       catch { return send(400, { error: 'Enter a valid investment, order side, and quantity.' }); }
     }
     try {
-      if (!pool) {
-        const connection = new URL(databaseUrl);
-        pool = new pg.Pool({
-          host: connection.hostname, port: Number(connection.port || 5432),
-          user: decodeURIComponent(connection.username), password: decodeURIComponent(connection.password),
-          database: decodeURIComponent(connection.pathname.slice(1)),
-          ssl: {
-            rejectUnauthorized: true,
-            ...(databaseCaFile && { ca: readFileSync(databaseCaFile, 'utf8') }),
-          },
-          max: 5, connectionTimeoutMillis: 5000,
-        });
-        pool.on('error', error => console.error('Digit database pool error:', error.code ?? 'UNKNOWN'));
-      }
+      getPool();
       if (trade) {
-        const error = await placeOrder(pool, uid, mode, trade, broker);
-        return error ? send(409, { error }) : send(200, { success: true });
+        const result = await placeOrder(pool, uid, mode, trade);
+        if (typeof result === 'string') return send(409, { error: result });
+        return send(result.status === 'pending' ? 202 : 200, { success: true, ...result });
       }
       return send(200, await readPortfolio(pool, uid, mode));
     } catch (error) {
@@ -219,5 +211,5 @@ export function createPortfolioApi({
       return send(503, { error: 'Cloud portfolio storage is temporarily unavailable.' });
     }
   }
-  return { middleware, close: () => pool?.end() };
+  return { middleware, processNext: () => processStockOrder(getPool(), broker), close: () => pool?.end() };
 }

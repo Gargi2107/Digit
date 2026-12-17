@@ -40,7 +40,7 @@ function OrderForm({ asset, quote, mode, setMode, portfolio, portfolioError, sub
     setDone(false);
     if (!eligible || !portfolio) return;
     if (!Number.isSafeInteger(total) || total <= 0) return setError('Enter a valid amount or quantity.');
-    if (side === 'buy' && total > portfolio.cash) return setError('This order exceeds your available virtual cash.');
+    if (side === 'buy' && total > portfolio.cash - (portfolio.reservedCash ?? 0)) return setError('This order exceeds your available virtual cash.');
     if (side === 'sell' && quantity > holding) return setError('This redemption exceeds your available units.');
     setError('');
     setReview({ symbol: asset.symbol, side, quantity, quote, mode, requestId: crypto.randomUUID() });
@@ -65,7 +65,7 @@ function OrderForm({ asset, quote, mode, setMode, portfolio, portfolioError, sub
     <h2>Paper order</h2>
     {mode !== 'market' ? <><p>Fund and Treasury bill orders use the Market data portfolio.</p>
       <button className="button button-small" onClick={() => setMode('market')}>Switch to Market data</button></> : <>
-      <dl className="order-balances"><div><dt>Virtual cash</dt><dd>{inr(portfolio?.cash / 100)}</dd></div>
+      <dl className="order-balances"><div><dt>Available cash</dt><dd>{inr((portfolio?.cash - (portfolio?.reservedCash ?? 0)) / 100)}</dd></div>
         <div><dt>{fund ? 'Fund units held' : 'Bills held'}</dt><dd>{holding / asset.units}</dd></div></dl>
       <div className="trade-sides" aria-label="Order side">
         {['buy', 'sell'].map(option => <button key={option} disabled={busy} aria-pressed={option === side}

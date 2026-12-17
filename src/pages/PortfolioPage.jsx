@@ -57,7 +57,7 @@ export default function PortfolioPage({ mode, setMode, portfolio, portfolioError
     <div className="portfolio-grid">
       {[
         ['Portfolio value', portfolio && complete ? portfolio.cash + latestValue : null, PieChart, 'blue'],
-        ['Virtual cash', portfolio?.cash, Wallet, 'blue'],
+        ['Available cash', portfolio && portfolio.cash - (portfolio.reservedCash ?? 0), Wallet, 'blue'],
         ['Holdings value', portfolio && complete ? latestValue : null, BriefcaseBusiness, 'purple'],
         ['Unrealised P/L', portfolio && complete ? latestValue - cost : null, ArrowUpRight, 'amber'],
         ['Realised P/L', realized, History, 'cyan'],
@@ -83,18 +83,18 @@ export default function PortfolioPage({ mode, setMode, portfolio, portfolioError
 
     <section className="home-section"><header className="section-heading"><h2>Order history</h2></header>
       <div className="panel table-scroll">{portfolio?.orders.length ? <table>
-        <thead><tr><th>Executed at</th><th>Investment</th><th>Action</th><th>Quantity</th><th>Price</th><th>Order value</th></tr></thead>
+        <thead><tr><th>Submitted at</th><th>Status</th><th>Investment</th><th>Action</th><th>Quantity</th><th>Price</th><th>Order value</th></tr></thead>
         <tbody>{portfolio.orders.map(order => {
           const asset = paperAsset(order.symbol);
           const name = market.quotes[order.symbol]?.meta?.scheme_name ?? (asset?.type === 'stock' ? order.symbol : asset?.name ?? order.symbol);
           return <tr key={order.id}>
-            <td>{updatedAt(order.time)}</td><td>{asset ? <Link to={asset.to}>{name}</Link> : name}</td>
+            <td>{updatedAt(order.time)}</td><td>{order.status ?? 'filled'}</td><td>{asset ? <Link to={asset.to}>{name}</Link> : name}</td>
             <td className={order.side === 'buy' ? 'up' : 'down'}>{orderLabel(asset, order.side)}</td>
             <td>{asset ? unitsFormat.format(order.quantity / asset.units) : number(order.quantity)}</td>
             <td>{inr(order.price / (asset?.scale ?? 100))}</td><td>{inr(order.total / 100)}</td>
           </tr>;
         })}</tbody>
-      </table> : portfolio && <EmptyState icon={History} title="No completed orders yet">Your completed paper orders will be listed here.</EmptyState>}</div>
+      </table> : portfolio && <EmptyState icon={History} title="No orders yet">Your paper orders will be listed here.</EmptyState>}</div>
     </section>
   </div>;
 }

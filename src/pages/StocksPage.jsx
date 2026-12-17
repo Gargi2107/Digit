@@ -18,7 +18,8 @@ function OrderTicket({ stock, quote, mode, portfolio, portfolioError, submitTrad
   const [review, setReview] = useState(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState(null);
-  const holding = portfolio?.positions[stock.symbol]?.quantity ?? 0;
+  const position = portfolio?.positions[stock.symbol];
+  const holding = (position?.quantity ?? 0) - (position?.reserved ?? 0);
   const canTrade = tradableQuote(quote, mode);
   const shares = /^\d+$/.test(quantity) ? Number(quantity) : NaN;
   const total = Number.isSafeInteger(shares) && quote ? Math.round(quote.price * 100) * shares : NaN;
@@ -37,7 +38,7 @@ function OrderTicket({ stock, quote, mode, portfolio, portfolioError, submitTrad
       setFeedback({ error: 'Enter a positive whole number of shares.' });
       return;
     }
-    if (side === 'buy' && total > portfolio.cash) {
+    if (side === 'buy' && total > portfolio.cash - (portfolio.reservedCash ?? 0)) {
       setFeedback({ error: 'This order exceeds your available virtual cash.' });
       return;
     }
@@ -52,8 +53,8 @@ function OrderTicket({ stock, quote, mode, portfolio, portfolioError, submitTrad
     setBusy(true);
     setFeedback(null);
     try {
-      await submitTrade(review);
-      setFeedback({ message: `${review.side === 'buy' ? 'Bought' : 'Sold'} ${review.quantity} ${stock.symbol} ${review.quantity === 1 ? 'share' : 'shares'} with virtual money.` });
+      const receipt = await submitTrade(review);
+      setFeedback({ message: `Order ${receipt.status}. View its status in your paper portfolio.` });
       setReview(null);
     } catch (error) {
       setFeedback({ error: error.message });
@@ -70,8 +71,8 @@ function OrderTicket({ stock, quote, mode, portfolio, portfolioError, submitTrad
       <button className={side === 'buy' ? 'selected' : ''} aria-pressed={side === 'buy'} disabled={busy} onClick={() => chooseSide('buy')}>Buy</button>
       <button className={side === 'sell' ? 'selected sell' : ''} aria-pressed={side === 'sell'} disabled={busy} onClick={() => chooseSide('sell')}>Sell</button>
     </div>
-    <dl className="order-balances"><div><dt>Virtual cash</dt><dd>{inr(portfolio?.cash / 100)}</dd></div>
-      <div><dt>Shares held</dt><dd>{number(holding)}</dd></div></dl>
+    <dl className="order-balances"><div><dt>Available cash</dt><dd>{inr((portfolio?.cash - (portfolio?.reservedCash ?? 0)) / 100)}</dd></div>
+      <div><dt>Available shares</dt><dd>{number(holding)}</dd></div></dl>
     <form onSubmit={reviewOrder}>
       <label htmlFor="quantity">Quantity</label>
       <input id="quantity" type="number" inputMode="numeric" min="1" step="1" required value={quantity} disabled={busy || Boolean(review)}
