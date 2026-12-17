@@ -8,7 +8,6 @@ export default defineConfig(({ mode }) => {
   const portfolio = createPortfolioApi({
     databaseUrl: env.DIGIT_DATABASE_URL,
     databaseCaFile: env.DIGIT_DATABASE_CA_FILE,
-    brokerUrl: env.DIGIT_MOCK_BROKER_URL,
     firebaseProjectId: env.DIGIT_FIREBASE_PROJECT_ID,
   });
   function registerApi(server) {

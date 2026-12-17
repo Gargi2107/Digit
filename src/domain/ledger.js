@@ -9,7 +9,11 @@ export function executeTrade(portfolio, { symbol, side, quantity, quote, mode })
   if (!Number.isSafeInteger(quantity) || quantity < 1) throw new Error('Enter a valid positive quantity.');
   if (!canPaperTrade(asset, side, quote, mode)) throw new Error('This order needs a valid reference price and an eligible investment.');
 
-  const price = orderPrice(asset, quote);
+  return applyPricedTrade(portfolio, { symbol, side, quantity, price: orderPrice(asset, quote), quoteTime: quote.time });
+}
+
+export function applyPricedTrade(portfolio, { symbol, side, quantity, price, quoteTime }) {
+  const asset = paperAsset(symbol);
   const total = orderValue(asset, price, quantity);
   if (!Number.isSafeInteger(total) || total < 1) throw new Error('Order amount is out of range.');
 
@@ -35,7 +39,7 @@ export function executeTrade(portfolio, { symbol, side, quantity, quote, mode })
 
   const order = {
     id: globalThis.crypto.randomUUID(), symbol, side, quantity, price, total, realized,
-    time: Date.now(), quoteTime: quote.time,
+    time: Date.now(), quoteTime,
   };
   return { cash, positions, orders: [order, ...portfolio.orders] };
 }

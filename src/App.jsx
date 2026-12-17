@@ -100,13 +100,14 @@ export default function App() {
 
   async function submitTrade(trade) {
     if (!user || auth.currentUser?.uid !== user.uid) throw new Error('Sign in to place a paper order.');
-    await cloudPortfolio(user, mode, trade);
+    const receipt = await cloudPortfolio(user, mode, trade);
     setRevision(value => value + 1);
     if (typeof BroadcastChannel === 'function') {
       const channel = new BroadcastChannel('digit-portfolio');
       channel.postMessage(key);
       channel.close();
     }
+    return receipt;
   }
 
   function toggleWatch(symbol) {
@@ -114,6 +115,12 @@ export default function App() {
   }
 
   const portfolio = portfolioResult.key === key ? portfolioResult.portfolio : undefined;
+  const pending = portfolio?.orders.some(order => order.status === 'pending');
+  useEffect(() => {
+    if (!user || !(pending || portfolioResult.key === key && portfolioResult.error)) return;
+    const timer = setTimeout(() => setRevision(value => value + 1), 3000);
+    return () => clearTimeout(timer);
+  }, [pending, portfolioResult, key, user]);
   const portfolioError = portfolioResult.key === key ? portfolioResult.error : undefined;
   const stockProps = { mode, setMode, watchlist, toggleWatch, portfolio, portfolioError, submitTrade, canPlaceOrders: Boolean(user) };
   return <div className="app">
